@@ -8,6 +8,10 @@ import time
 from PyQt5.QtCore import QTimer
 import qtawesome as qta
 from core.serial_worker import FPGALoader
+from core.depurador import (Alvo, ErroAlvo, detecta, nome_motivo, nome_excecao, acesso_memoria,
+                            CarregadorDepurador, ServidorGDB, N_HWBP, RSN_BKP, RSN_EBREAK, RSN_WATCH,
+                            CSR_MCAUSE, CSR_MTVAL, CSR_MINSTRET)
+from core.toolchain import bundled_bin_dir
 from core.connection_manager import ConnectionManager
 from core.paths import artifact_path
 from core.toolchain import find_toolchain, gcc_command, NO_WINDOW
@@ -91,7 +95,7 @@ class MiniAssembler:
                     instr_bin = (imm << 12) | (rd << 7) | 0x37
                 elif op == 'jal':
                     rd = cls.REGS[args[0]]
-                    offset = (labels[args[1]] - pc) & 0xFFFFF
+                    offset = (labels[args[1]] - pc) & 0x1FFFFF   # 21 bits: o bit 20 é o sinal
                     imm20 = (offset >> 20) & 1
                     imm10_1 = (offset >> 1) & 0x3FF
                     imm11 = (offset >> 11) & 1
@@ -127,6 +131,16 @@ class MainController:
         self.conn_mgr = ConnectionManager()
         self.fpga_worker = FPGALoader()
         self.debug_ser = None 
+        # Depurador para o GDB (bitstream v2.1+): mesma camada do servidor do GDB do SoC
+        self.alvo = None
+        self.tem_gdb = False
+        self.loader_gdb = CarregadorDepurador()
+        self.loader_gdb.log_msg.connect(self.display_log)
+        self.bkps = {}                  # linha do editor -> endereço (breakpoints de hardware)
+        self.enderecos_mem = set()      # Palavras mostradas no painel de memória no modo placa
+        self.ultimo_mcause = 0
+        self.servidor_gdb = None
+        self.ser_gdb = None
         
         # CONEXÕES DE SINAIS
         self.view.request_upload.connect(self.on_click_upload)
@@ -135,6 +149,7 @@ class MainController:
         self.view.request_reset_fpga.connect(self.handle_hw_reset) 
         self.view.request_set_bkp.connect(self.handle_set_bkp)
         self.view.request_clr_bkp.connect(self.handle_clr_bkp)
+        self.view.request_del_bkp.connect(self.handle_del_bkp)
         self.view.editor.textChanged.connect(self.on_editor_changed)
 
         if hasattr(self, 'io_view') or True:
@@ -167,7 +182,15 @@ class MainController:
                 self.debug_ser.rts = False
                 time.sleep(0.05)
                 self.debug_ser.write(b'\xCA\xFE\xBA\xBE')
-                self.display_log("Debugger Conectado. HW Interceptado.", "info")
+                time.sleep(0.02)
+                self.alvo = Alvo(ser=self.debug_ser)
+                self.tem_gdb = detecta(self.debug_ser)
+                if self.tem_gdb:
+                    self.display_log("Depurador conectado (bitstream v2.1+: envio pela RAM, 4 breakpoints, "
+                                     "memória da placa).", "info")
+                else:
+                    self.display_log("Depurador conectado (bitstream anterior à v2.1: 1 breakpoint, envio pelo "
+                                     "bootloader).", "info")
             except Exception as e:
                 self.conn_mgr.release_port("rv32i")
                 self.display_log(f"Erro ao abrir porta de debug: {e}", "error")
@@ -181,6 +204,9 @@ class MainController:
             self.debug_ser.rts = True 
             self.debug_ser.close()
             self.debug_ser = None
+        self.alvo = None
+        self.tem_gdb = False
+        self.bkps = {}
             
         self.exec_mode = 'SIM'
         self.hw_running = False
@@ -195,7 +221,9 @@ class MainController:
 
     def _auto_sync(self):
         ser = self._get_serial()
-        if ser:
+        if ser and self.tem_gdb:
+            self._sync_gdb()
+        elif ser:
             ser.reset_input_buffer()
             ser.write(b'\x10') # CMD_READ_REG
             dados = ser.read(132)
@@ -217,6 +245,137 @@ class MainController:
                 
                 self.view.update_hardware_ui(regs, self.model.memory, 0)
                 self.view.highlight_line(self.model.get_current_line())
+
+    def _sync_gdb(self):
+        """Registradores, memória e exceções lidos da placa pelo depurador (bitstream v2.1+)."""
+        a = self.alvo
+        try:
+            regs = a.le_registradores()
+            hw_pc = regs[32]
+            # Painel de memória: as palavras que o programa já acessou e a que a próxima instrução vai acessar
+            try:
+                instr = int.from_bytes(a.le_memoria(hw_pc, 4), 'little')
+                end = acesso_memoria(instr, regs)
+                if end is not None:
+                    self.enderecos_mem.add(end)
+            except ErroAlvo:
+                pass
+            memoria = {}
+            for end in sorted(self.enderecos_mem):
+                try:
+                    memoria[end] = int.from_bytes(a.le_memoria(end, 4), 'little')
+                except ErroAlvo:
+                    self.enderecos_mem.discard(end)          # Fora do mapa: a instrução vai gerar uma exceção
+            mcause = a.le_csr(CSR_MCAUSE)
+            if mcause != self.ultimo_mcause and mcause != 0:
+                mtval = a.le_csr(CSR_MTVAL)
+                self.display_log(f"Exceção: {nome_excecao(mcause)} (mcause = {mcause}, mtval = 0x{mtval:08X}). "
+                                 "O PC foi para o mtvec.", "error")
+            self.ultimo_mcause = mcause
+        except ErroAlvo as e:
+            self.display_log(f"O depurador não respondeu: {e}", "error")
+            return
+
+        logical_pc = (hw_pc - 0x80000800) // 4 if hw_pc >= 0x80000800 else 0
+        self.model.pc = logical_pc
+        self.model.stage = 0
+        self.model.halted = logical_pc >= len(self.model.instructions)
+        self.view.update_hardware_ui(regs[:32], memoria, 0)
+        self.view.highlight_line(self.model.get_current_line())
+
+    def _instrucoes_executadas(self):
+        try:
+            return self.alvo.le_csr(CSR_MINSTRET)
+        except ErroAlvo:
+            return None
+
+    def _inicia_envio(self, payload, progresso_cb, fim_cb):
+        """Envia o programa pelo depurador (v2.1+) ou pelo bootloader, ligando os sinais à aba que pediu."""
+        ser = self._get_serial()
+        if not ser:
+            fim_cb(False)
+            return
+        loader = self.loader_gdb if self.tem_gdb else self.fpga_worker
+        for sinal in (loader.progress_update, loader.finished):
+            try:
+                sinal.disconnect()
+            except TypeError:
+                pass
+        loader.progress_update.connect(progresso_cb)
+        loader.finished.connect(fim_cb)
+        if self.tem_gdb:
+            loader.set_payload(payload, self.alvo)
+        else:
+            loader.set_payload(payload, ser)
+        loader.start()
+
+    # ==========================================
+    # SERVIDOR DO GDB (LAB 2 - I/O)
+    # ==========================================
+    def handle_gdb_server(self, ligar):
+        if ligar:
+            self._liga_servidor_gdb()
+        else:
+            self._para_servidor_gdb()
+
+    def _io_log(self, msg, tipo="info"):
+        cores = {"error": "#ef4444", "success": "#10b981", "info": "#38bdf8"}
+        if hasattr(self, 'io_view'):
+            self.io_view.log(msg, cores.get(tipo, "#cbd5e1"))
+
+    def _liga_servidor_gdb(self):
+        # A placa passa a ser do servidor: a GUI fecha a sessão dela e abre a porta para ele
+        self.run_timer.stop()
+        self.hw_running = False
+        self.close_serial()
+        port, baud = self.conn_mgr.get_port(), self.conn_mgr.get_baud()
+        self.conn_mgr.claim_port("gdb", self._para_servidor_gdb)
+        try:
+            ser = serial.Serial(port, baud, rtscts=False, dsrdtr=False, timeout=1)
+            ser.rts = False
+            time.sleep(0.02)
+            ser.write(b'\xCA\xFE\xBA\xBE')
+            time.sleep(0.02)
+            if not detecta(ser):
+                ser.rts = True
+                ser.close()
+                raise IOError("o bitstream da placa não tem o depurador para o GDB (grave a v2.1 ou mais nova)")
+            ser.rts = True                  # O programa segue rodando até o GDB conectar
+        except (serial.SerialException, IOError) as e:
+            self.conn_mgr.release_port("gdb")
+            self._io_log(f"[GDB] Não deu para iniciar o servidor: {e}", "error")
+            self.io_view.set_gdb_state(False)
+            return
+        self.ser_gdb = ser
+        self.servidor_gdb = ServidorGDB(ser)
+        self.servidor_gdb.log_msg.connect(lambda m, t: self._io_log(f"[GDB] {m}", t))
+        self.servidor_gdb.start()
+        self.io_view.set_gdb_state(True)
+
+        elf = os.path.abspath(os.path.join("build", "fpga", "bin", "gui_io_temp.elf"))
+        gdb = os.path.join(bundled_bin_dir(), "riscv-none-elf-gdb")
+        if not os.path.exists(gdb) and not os.path.exists(gdb + ".exe"):
+            gdb = "riscv-none-elf-gdb"
+        self._io_log("[GDB] Em outro terminal, com o programa já enviado pelo botão Compile & Flash:", "info")
+        self._io_log(f'&nbsp;&nbsp;"{gdb}" "{elf}" -ex "target extended-remote :3333"', "success")
+        self._io_log("[GDB] Comandos úteis: break main, continue, next, step, print, info registers, "
+                     "watch, monitor reset halt. Ao sair do GDB, o programa segue rodando.", "info")
+
+    def _para_servidor_gdb(self):
+        if self.servidor_gdb is not None:
+            self.servidor_gdb.parar()
+            self.servidor_gdb = None
+            self._io_log("[GDB] Servidor parado.", "info")
+        if self.ser_gdb is not None:
+            try:
+                self.ser_gdb.rts = True
+                self.ser_gdb.close()
+            except serial.SerialException:
+                pass
+            self.ser_gdb = None
+        self.conn_mgr.release_port("gdb")
+        if hasattr(self, 'io_view'):
+            self.io_view.set_gdb_state(False)
 
     def handle_io_uart_transmit(self, char_str):
         """Transmite dados brutos em tempo real para a CPU RISC-V via USB-UART."""
@@ -305,8 +464,12 @@ class MainController:
         """Ao terminar de subir código, entramos oficialmente no Modo Hardware!"""
         if success:
             self.exec_mode = 'HW'
-            self.view.set_execution_mode('HW')
+            self.view.set_execution_mode('HW', self.tem_gdb)
             self.hw_running = False
+            self.view.mem_table.setRowCount(0)
+            self.enderecos_mem = set()
+            self.ultimo_mcause = 0
+            self._rearma_breakpoints()
             self._auto_sync() 
 
     # ==========================================
@@ -323,12 +486,7 @@ class MainController:
 
         binary_data = self.model.get_binary_image(instructions)
         self.view.progressBar.setValue(0)
-        
-        ser = self._get_serial()
-        if not ser: return
-        
-        self.fpga_worker.set_payload(binary_data, ser)
-        self.fpga_worker.start()
+        self._inicia_envio(binary_data, self.view.progressBar.setValue, self.on_upload_finished)
 
     def handle_hw_reset(self):
         """Reseta o estado atual respeitando estritamente o modo de execução ativo (SIM ou HW)."""
@@ -369,7 +527,7 @@ class MainController:
                     ser.write(b'\x0A') # Limpa Regs
                     ser.reset_input_buffer()
                     
-                    self.view.set_execution_mode('HW')
+                    self.view.set_execution_mode('HW', self.tem_gdb)
                     self.display_log("Hardware Resetado (PC = 0x80000800). Modo Placa ativo.", "success")
                     self._auto_sync()
                 except Exception as e:
@@ -418,7 +576,9 @@ class MainController:
                         else:
                             # Caso contrário, mantém o comportamento original de Debug / Breakpoint (Lab 1)
                             chunk = ser.read(ser.in_waiting)
-                            if b'\xBB' in chunk: 
+                            if b'\xBB' in chunk and self.tem_gdb:
+                                self._parada_gdb()
+                            elif b'\xBB' in chunk: 
                                 self.display_log("BREAKPOINT DE HARDWARE ATINGIDO!", "error")
                                 self.run_timer.stop()
                                 self.hw_running = False
@@ -431,12 +591,37 @@ class MainController:
                     except Exception as e:
                         print(f"Erro no Polling Serial: {e}")
             else:
-                # MODO PAUSADO (Mantém igual)
-                if ser:
+                # MODO PAUSADO
+                if ser and self.tem_gdb:
+                    try:
+                        self.alvo.modo_depurador()
+                        self.alvo.passo()
+                    except ErroAlvo as e:
+                        self.display_log(f"Passo falhou: {e}", "error")
+                    self._auto_sync()
+                elif ser:
                     ser.rts = False
                     ser.write(b'\x03') 
                     time.sleep(0.01)   
                     self._auto_sync()
+
+    def _parada_gdb(self):
+        """O depurador avisou que o núcleo parou sozinho: confere o motivo (um 0xBB também pode ser saída)."""
+        a = self.alvo
+        a.modo_depurador()
+        a.para()
+        motivo = a.status()
+        if motivo & 0x0F not in (RSN_BKP, RSN_EBREAK, RSN_WATCH):
+            a.continua()
+            return
+        self.run_timer.stop()
+        self.hw_running = False
+        self.view.set_run_state(False)
+        pc = a.le_registradores()[32]
+        n = self._instrucoes_executadas()
+        extra = f"; {n} instruções executadas desde o reset (minstret)" if n is not None else ""
+        self.display_log(f"Parada: {nome_motivo(motivo)} em 0x{pc:08X}{extra}.", "error")
+        self._auto_sync()
 
     def handle_run_toggle(self):
         # ----------------------------------------------------
@@ -465,7 +650,14 @@ class MainController:
                 self.hw_running = False
                 self.view.set_run_state(False)
                 ser = self._get_serial()
-                if ser:
+                if ser and self.tem_gdb:
+                    self.alvo.modo_depurador()
+                    self.alvo.para()
+                    self._auto_sync()
+                    n = self._instrucoes_executadas()
+                    if n is not None:
+                        self.view.log(f">> {n} instruções executadas desde o reset (minstret).", "#8B9BB4")
+                elif ser:
                     ser.rts = False
                     time.sleep(0.01)
                     ser.write(b'\xCA\xFE\xBA\xBE') # Assume o controlo da FSM
@@ -480,22 +672,62 @@ class MainController:
                 if ser:
                     self.hw_running = True
                     self.view.set_run_state(True)
-                    ser.write(b'\x02') # CMD_RESUME
-                    time.sleep(0.01)   
-                    ser.rts = True     
+                    if self.tem_gdb:
+                        self.alvo.continua()
+                    else:
+                        ser.write(b'\x02') # CMD_RESUME
+                        time.sleep(0.01)
+                        ser.rts = True
                     self.run_timer.start(100) # Liga o timer para fazer o polling (ver abaixo)
                     self.view.log(">> Hardware em execução livre...", "#3b82f6")
 
     # ==========================================
     # ARMA/DESARMA BREAKPOINTS DE HARDWARE
     # ==========================================
+    def _com_nucleo_parado(self, acao):
+        """Executa acao() com o núcleo parado (o depurador só aceita comandos assim) e retoma se rodava."""
+        rodando = self.hw_running
+        self.alvo.modo_depurador()
+        if rodando:
+            self.alvo.para()
+        try:
+            return acao()
+        finally:
+            if rodando:
+                self.alvo.continua()
+
+    def _rearma_breakpoints(self):
+        """Depois de um envio, recalcula os endereços das linhas marcadas (o código pode ter mudado)."""
+        if not self.tem_gdb:
+            return
+        self.alvo.limpa_breakpoints()
+        self.bkps = {}
+        texto = self.view.editor.toPlainText()
+        for linha in sorted(self.view.bkp_lines):
+            addr = self._calculate_pc_from_line(texto, linha)
+            if addr is not None and self.alvo.poe_hwbp(addr):
+                self.bkps[linha] = addr
+            else:
+                self.view.remove_breakpoint_ui(linha)
+
     def handle_set_bkp(self, line_idx):
         addr = self._calculate_pc_from_line(self.view.editor.toPlainText(), line_idx)
-        if addr is not None:
+        if addr is not None and self._get_serial() and self.tem_gdb:
+            self.exec_mode = 'HW'
+            self.view.set_execution_mode('HW', True)
+            if self._com_nucleo_parado(lambda: self.alvo.poe_hwbp(addr)):
+                self.bkps[line_idx] = addr
+                self.display_log(f"Breakpoint em 0x{addr:08X} ({len(self.bkps)} de {N_HWBP}).", "error")
+            else:
+                self.view.remove_breakpoint_ui(line_idx)
+                self.display_log(f"O SoC tem {N_HWBP} breakpoints de hardware, e todos estão em uso.", "error")
+        elif addr is not None:
+            # Bitstream anterior à v2.1: um breakpoint só (o novo substitui o anterior)
+            self.view.set_breakpoints_ui({line_idx})
             ser = self._get_serial()
             if ser:
                 self.exec_mode = 'HW'
-                self.view.set_execution_mode('HW')
+                self.view.set_execution_mode('HW', self.tem_gdb)
                 was_running = self.hw_running 
                 
                 ser.rts = False
@@ -518,9 +750,23 @@ class MainController:
                     time.sleep(0.01)
                     ser.rts = True     # Libera a placa
         else:
+            self.view.remove_breakpoint_ui(line_idx)
             self.display_log("Linha inválida para BKP.", "error")
 
+    def handle_del_bkp(self, line_idx):
+        addr = self.bkps.pop(line_idx, None)
+        if self.tem_gdb and addr is not None and self.debug_ser and self.debug_ser.is_open:
+            self._com_nucleo_parado(lambda: self.alvo.tira_hwbp(addr))
+            self.display_log(f"Breakpoint em 0x{addr:08X} removido.", "success")
+        elif not self.tem_gdb and self.debug_ser and self.debug_ser.is_open:
+            self.handle_clr_bkp()
+
     def handle_clr_bkp(self):
+        if self.tem_gdb and self.debug_ser and self.debug_ser.is_open:
+            self._com_nucleo_parado(self.alvo.limpa_breakpoints)
+            self.bkps = {}
+            self.display_log("Breakpoints removidos.", "success")
+            return
         ser = self._get_serial()
         if ser:
             was_running = self.hw_running
@@ -592,6 +838,7 @@ class MainController:
                 
     def cleanup_hardware(self):
         """Chamado automaticamente ao fechar a aplicação para não deixar a FPGA em estado zumbi."""
+        self._para_servidor_gdb()
         if self.debug_ser and self.debug_ser.is_open:
             try:
                 # 1. Assume o controle para garantir que a placa nos ouça
@@ -745,17 +992,8 @@ class MainController:
             size_kb = len(binary_payload) / 1024
             self.io_view.log(f">> Sucesso! Binário gerado: {size_kb:.2f} KB. Iniciando Upload Serial...", "#10b981")
             self.io_view.btn_upload.setText(" Flashing...")
-            
-            # Reconecta os sinais para a Aba de I/O
-            self.fpga_worker.progress_update.disconnect()
-            try: self.fpga_worker.finished.disconnect(self.on_upload_finished)
-            except: pass
-            
-            self.fpga_worker.progress_update.connect(self.io_view.progressBar.setValue)
-            self.fpga_worker.finished.connect(self.on_io_upload_finished)
 
-        self.fpga_worker.set_payload(binary_payload, ser)
-        self.fpga_worker.start()
+        self._inicia_envio(binary_payload, self.io_view.progressBar.setValue, self.on_io_upload_finished)
         
     def _reset_io_ui_state(self):
         """Função auxiliar para destravar a interface se algo der errado no upload/compilação do Lab 2."""
@@ -786,11 +1024,3 @@ class MainController:
                     
             else:
                 self.io_view.log("[ERRO] Falha na comunicação com a FPGA durante o envio.", "#ef4444")
-            
-            # Desfaz conexões temporárias
-            self.fpga_worker.progress_update.disconnect(self.io_view.progressBar.setValue)
-            self.fpga_worker.finished.disconnect(self.on_io_upload_finished)
-            
-            # Reconecta na Aba 1 para quando o usuário voltar para lá
-            self.fpga_worker.progress_update.connect(self.view.progressBar.setValue)
-            self.fpga_worker.finished.connect(self.on_upload_finished)

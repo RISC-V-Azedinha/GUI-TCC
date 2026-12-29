@@ -33,11 +33,27 @@ GUI-TCC/
 
 A versão pronta para Windows está na página de [Releases](https://github.com/RISC-V-Azedinha/GUI-TCC/releases): baixe o `GUI-TCC-windows-x64.zip`, extraia e execute `GUI-TCC.exe` (não é preciso instalar Python).
 
-> ⚠️ Os binários deste repositório (`artifacts/cnn_server.bin`, `artifacts/kernel.bin`) e o laboratório de I/O usam o GPIO novo (portas com direção + pino, displays de 7 segmentos e LEDs RGB) e os recursos da NPU do SoC RISC-V **v1.3.0 ou posterior**. Grave na FPGA o bitstream dessa versão ([releases do RISC-V](https://github.com/RISC-V-Azedinha/RISC-V/releases)).
+> ⚠️ Os binários deste repositório (`artifacts/cnn_server.bin`, `artifacts/kernel.bin`) e o laboratório de I/O usam o GPIO novo (portas com direção + pino, displays de 7 segmentos e LEDs RGB) e os recursos da NPU do SoC RISC-V **v2.0 ou posterior** (o `cnn_server.bin` é o da v2.1). A depuração descrita abaixo precisa da **v2.1**. Grave na FPGA o bitstream de uma dessas versões ([releases do RISC-V](https://github.com/RISC-V-Azedinha/RISC-V/releases)).
 
 No laboratório de I/O, o código em C pode usar a HAL de GPIO do BSP (`#include "hal/hal_gpio.h"`): `hal_gpio_set_dir`, `hal_gpio_write`, `hal_gpio_read`, `hal_leds_write`, `hal_seg7_write_dec`, `hal_rgb_set` etc.
 
-O executável já inclui o GCC RISC-V (xPack `riscv-none-elf-gcc`) usado pela aba **I/O**; ele é adicionado ao `PATH` da aplicação automaticamente, sem instalação extra.
+## Depuração na placa
+
+Com o bitstream **v2.1 ou posterior**, a GUI usa o depurador para o GDB do SoC, pela mesma porta USB:
+
+- **Aba RV32I:** o programa vai direto para a RAM, sem o bootloader, e é conferido depois do envio; até **quatro breakpoints** (botão direito no editor); o painel de memória mostra a **memória da placa**, com as palavras que o programa acessa; o console mostra o motivo de cada parada, as instruções executadas (`minstret`) e as exceções (`mcause` e `mtval`), como um `sw` fora do mapa de memória.
+- **Aba I/O:** o botão **Servidor GDB** libera a placa para o `riscv-none-elf-gdb` (ou o VS Code) em `localhost:3333`, para depurar o programa em C enviado pelo *Compile & Flash* linha a linha:
+
+```bash
+riscv-none-elf-gdb build/fpga/bin/gui_io_temp.elf -ex "target extended-remote :3333"
+(gdb) monitor reset halt
+(gdb) break main
+(gdb) continue
+```
+
+Com um bitstream anterior, a aba RV32I volta ao modo antigo (um breakpoint, envio pelo bootloader) e o servidor do GDB não é iniciado. O servidor é o mesmo do SoC: `core/gdbserver.py` é uma cópia de `tools/gdbserver.py` do [repositório RISC-V](https://github.com/RISC-V-Azedinha/RISC-V), e deve ser atualizado junto com ele.
+
+O executável já inclui o GCC RISC-V (xPack `riscv-none-elf-gcc`, com o `riscv-none-elf-gdb`) usado pela aba **I/O**; ele é adicionado ao `PATH` da aplicação automaticamente, sem instalação extra.
 
 Rodando pelo código-fonte, a aba **I/O** usa o toolchain do sistema (`riscv64-unknown-elf-gcc`, ex.: pacotes `gcc-riscv64-unknown-elf` e `picolibc-riscv64-unknown-elf` no Ubuntu) ou uma cópia local baixada com:
 

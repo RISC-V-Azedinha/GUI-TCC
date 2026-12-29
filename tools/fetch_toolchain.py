@@ -25,7 +25,7 @@ TRIPLET = "riscv-none-elf"
 MULTILIB = ("rv32i", "ilp32")  # -march=rv32i -mabi=ilp32
 
 KEEP_BIN = {f"{TRIPLET}-{tool}" for tool in
-            ("gcc", "cpp", "as", "ld", "ld.bfd", "objcopy", "objdump", "size", "readelf", "nm")}
+            ("gcc", "cpp", "as", "ld", "ld.bfd", "objcopy", "objdump", "size", "readelf", "nm", "gdb")}
 DROP_LIBEXEC = {"cc1plus", "f951", "lto1", "g++-mapper-server"}
 DROP_LIBS = ("stdc++", "supc++", "gfortran")  # bibliotecas de C++/Fortran da multilib
 

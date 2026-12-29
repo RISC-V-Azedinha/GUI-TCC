@@ -26,6 +26,7 @@ class RV32IWidget(QWidget):
     request_sync_fpga = pyqtSignal()
     request_set_bkp = pyqtSignal(int)
     request_clr_bkp = pyqtSignal()
+    request_del_bkp = pyqtSignal(int)
 
     def __init__(self):
         super().__init__()
@@ -224,7 +225,7 @@ class RV32IWidget(QWidget):
         # Setup do Context Menu para Breakpoints
         self.editor.setContextMenuPolicy(Qt.CustomContextMenu)
         self.editor.customContextMenuRequested.connect(self.show_editor_menu)
-        self.bkp_line_idx = -1
+        self.bkp_lines = set()          # Linhas com breakpoint (até 4 no bitstream v2.1+, 1 nos anteriores)
         self.current_exec_line = -1
 
     def _section_title(self, icon_name: str, text: str) -> QHBoxLayout:
@@ -255,12 +256,14 @@ class RV32IWidget(QWidget):
     def clear_log(self):
         self.console.clear()
         
-    def set_execution_mode(self, mode: str):
-        """Altera os painéis e o indicador visual baseado no modo de execução."""
+    def set_execution_mode(self, mode: str, mostra_memoria: bool = False):
+        """Altera os painéis e o indicador visual baseado no modo de execução.
+
+        No modo placa, a memória só aparece com o depurador da v2.1+, que a lê da placa."""
         if mode == 'HW':
             self.mode_indicator.setText("MODO: FPGA (HARDWARE)")
             self.mode_indicator.setStyleSheet("color: #ef4444; font-weight: bold; padding-left: 8px; background: transparent;")
-            self.mem_widget.setVisible(False) # Esconde a memória no modo FPGA
+            self.mem_widget.setVisible(mostra_memoria)
         else:
             self.mode_indicator.setText("MODO: SIMULAÇÃO LOCAL")
             self.mode_indicator.setStyleSheet("color: #3b82f6; font-weight: bold; padding-left: 8px; background: transparent;")
@@ -322,12 +325,12 @@ class RV32IWidget(QWidget):
         menu = QMenu()
         menu.setStyleSheet("QMenu { background-color: #1A1D24; color: #E2E8F0; border: 1px solid #2A2F3A; } QMenu::item:selected { background-color: #3B82F6; }")
         
-        toggle_bkp_action = QAction(qta.icon('fa5s.circle', color='#ef4444'), "Toggle Breakpoint nesta linha", self)
+        toggle_bkp_action = QAction(qta.icon('fa5s.circle', color='#ef4444'), "Liga/desliga breakpoint nesta linha", self)
         toggle_bkp_action.triggered.connect(self.toggle_breakpoint)
         menu.addAction(toggle_bkp_action)
         
         # Adiciona a ação padrão de limpar BKP
-        clear_bkp_action = QAction(qta.icon('fa5.circle', color='#8B9BB4'), "Limpar Breakpoint", self)
+        clear_bkp_action = QAction(qta.icon('fa5.circle', color='#8B9BB4'), "Remover todos os breakpoints", self)
         clear_bkp_action.triggered.connect(self.clear_breakpoint)
         menu.addAction(clear_bkp_action)
         
@@ -337,21 +340,20 @@ class RV32IWidget(QWidget):
         """Renderizador unificado com posicionamento absoluto de bloco."""
         selections = []
 
-        # 1. Pinta o Breakpoint (Vermelho Escuro)
-        if self.bkp_line_idx >= 0:
+        # 1. Pinta os Breakpoints (Vermelho Escuro)
+        for linha in sorted(self.bkp_lines):
             sel_bkp = QTextEdit.ExtraSelection()
             sel_bkp.format.setBackground(QColor("#451a1e"))
             sel_bkp.format.setProperty(QTextFormat.FullWidthSelection, True)
             cursor = self.editor.textCursor()
-            # NOVA LÓGICA: Posicionamento absoluto e infalível
-            cursor.setPosition(self.editor.document().findBlockByNumber(self.bkp_line_idx).position())
+            cursor.setPosition(self.editor.document().findBlockByNumber(linha).position())
             sel_bkp.cursor = cursor
             selections.append(sel_bkp)
 
         # 2. Pinta a Linha de Execução Atual do PC (Azul Escuro)
         if self.current_exec_line >= 0:
             sel_exec = QTextEdit.ExtraSelection()
-            if self.current_exec_line == self.bkp_line_idx:
+            if self.current_exec_line in self.bkp_lines:
                 sel_exec.format.setBackground(QColor("#4c1d95")) 
             else:
                 sel_exec.format.setBackground(QColor("#1e293b")) 
@@ -370,18 +372,31 @@ class RV32IWidget(QWidget):
         self.update_editor_highlights()
 
     def toggle_breakpoint(self):
-        cursor = self.editor.textCursor()
-        self.bkp_line_idx = cursor.blockNumber()
-        self.update_editor_highlights() 
-        self.request_set_bkp.emit(self.bkp_line_idx)
+        linha = self.editor.textCursor().blockNumber()
+        if linha in self.bkp_lines:
+            self.bkp_lines.discard(linha)
+            self.update_editor_highlights()
+            self.request_del_bkp.emit(linha)
+        else:
+            self.bkp_lines.add(linha)
+            self.update_editor_highlights()
+            self.request_set_bkp.emit(linha)
 
     def clear_breakpoint(self):
         self.clear_breakpoints_ui()
         self.request_clr_bkp.emit()
 
     def clear_breakpoints_ui(self):
-        """Remove apenas a marcação visual do breakpoint (sem falar com o hardware)."""
-        self.bkp_line_idx = -1
+        """Remove apenas a marcação visual dos breakpoints (sem falar com o hardware)."""
+        self.bkp_lines = set()
+        self.update_editor_highlights()
+
+    def remove_breakpoint_ui(self, linha: int):
+        self.bkp_lines.discard(linha)
+        self.update_editor_highlights()
+
+    def set_breakpoints_ui(self, linhas):
+        self.bkp_lines = set(linhas)
         self.update_editor_highlights()
 
     
