@@ -97,6 +97,7 @@ class CHighlighter(QSyntaxHighlighter):
 class IOWidget(QWidget):
     request_compile_and_upload = pyqtSignal(str) 
     request_uart_send = pyqtSignal(str) # Sinal para envio de caracteres UART
+    request_gdb_server = pyqtSignal(bool)  # Liga/desliga o servidor do GDB (bitstream v2.1+)
 
     def __init__(self):
         super().__init__()
@@ -222,7 +223,16 @@ void main() {
         self.btn_upload.setProperty("class", "ActionBtn SuccessBtn")
         self.btn_upload.clicked.connect(self.trigger_compile_and_upload)
         
+        # Servidor do GDB: depura o programa enviado com o riscv-none-elf-gdb ou o VS Code
+        self.btn_gdb = QPushButton(" Servidor GDB")
+        self.btn_gdb.setIcon(qta.icon('fa5s.bug', color='#E2E8F0'))
+        self.btn_gdb.setProperty("class", "ActionBtn")
+        self.btn_gdb.setCheckable(True)
+        self.btn_gdb.setToolTip("Libera a placa para o GDB em localhost:3333 (precisa do bitstream v2.1+)")
+        self.btn_gdb.toggled.connect(self.request_gdb_server.emit)
+
         btn_layout.addWidget(self.progressBar)
+        btn_layout.addWidget(self.btn_gdb)
         btn_layout.addWidget(self.btn_upload)
         code_layout.addLayout(btn_layout)
 
@@ -323,6 +333,14 @@ void main() {
         self.console.clear()
         self.log(">> Salvando e invocando Toolchain RISC-V local...", "#38bdf8")
         self.request_compile_and_upload.emit(c_code)
+
+    def set_gdb_state(self, ligado: bool):
+        """Atualiza o botão sem emitir o sinal de novo (o controlador pode recusar o pedido)."""
+        self.btn_gdb.blockSignals(True)
+        self.btn_gdb.setChecked(ligado)
+        self.btn_gdb.blockSignals(False)
+        self.btn_gdb.setText(" Parar servidor GDB" if ligado else " Servidor GDB")
+        self.btn_upload.setEnabled(not ligado)
 
     def append_uart_output(self, text: str):
         """Atualiza a tela do terminal serial avançando o cursor automaticamente."""
