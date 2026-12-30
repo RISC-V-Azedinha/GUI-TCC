@@ -22,6 +22,41 @@ def fit_minimum(min_w: int, min_h: int, avail_w: int, avail_h: int):
             min(min_h, max(avail_h - WINDOW_FRAME_H, 480)))
 
 
+# Tamanho ideal da janela principal em px lógicos (sizeHint da RiscVEduApp, medido com escala 1) e a
+# folga para o painel do sistema; servem para escolher a escala no Linux antes de o Qt existir.
+IDEAL_W, IDEAL_H = 1426, 798
+PANEL_H = 64
+ESCALAS_LINUX = (1.5, 1.25, 1.0)
+
+
+def escala_para_tela(tela_w: int, tela_h: int) -> float:
+    """Maior escala em que a janela inteira (com moldura e painel) cabe numa tela de tela_w x tela_h px.
+
+    O tamanho é o que o X11 informa: com a escala fracionária do Wayland (ex.: notebook a 150%), o
+    XWayland já mostra a tela reduzida (2560x1600 vira 1707x1067) e o compositor amplia a janela;
+    aplicar mais 1,5 por cima dava 2,25x, e a interface ficava enorme e espremida.
+    """
+    for f in ESCALAS_LINUX:
+        if (IDEAL_W + WINDOW_FRAME_W) * f <= tela_w and (IDEAL_H + WINDOW_FRAME_H + PANEL_H) * f <= tela_h:
+            return f
+    return 1.0
+
+
+def tela_principal_x11():
+    """(largura, altura) da tela principal pelo xrandr, ou None."""
+    import re
+    import subprocess
+    try:
+        saida = subprocess.run(["xrandr", "--query"], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    telas = re.findall(r"^\S+ connected( primary)? (\d+)x(\d+)\+", saida, re.M)
+    if not telas:
+        return None
+    principal = next((t for t in telas if t[0]), telas[0])
+    return int(principal[1]), int(principal[2])
+
+
 # =====================================================================
 # TRUQUES AGRESSIVOS PARA MODO ESCURO E SCALING (LINUX & WINDOWS)
 # =====================================================================
@@ -32,10 +67,12 @@ if platform.system() == "Linux":
     os.environ['QT_QPA_PLATFORMTHEME'] = 'gtk3'
     os.environ['GTK_THEME'] = 'Adwaita:dark'
 
-    # FIX DO ZOOM: Desativa o auto-scaling agressivo do Linux e aplica um zoom
-    # manual de 125% (1.25). Se achar que ainda está pequeno, mude para '1.5'.
+    # Escala: a maior de 1,5 / 1,25 / 1,0 em que a janela cabe inteira na tela principal (o
+    # auto-scaling do Qt fica desligado). Um QT_SCALE_FACTOR já definido no ambiente tem prioridade.
     os.environ['QT_AUTO_SCREEN_SCALE_FACTOR'] = '0'
-    os.environ['QT_SCALE_FACTOR'] = '1.50'
+    if 'QT_SCALE_FACTOR' not in os.environ:
+        tela = tela_principal_x11()
+        os.environ['QT_SCALE_FACTOR'] = str(escala_para_tela(*tela) if tela else 1.0)
 
 elif platform.system() == "Windows":
     sys.argv += ['-platform', 'windows:darkmode=1']
