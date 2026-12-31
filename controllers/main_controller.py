@@ -11,6 +11,7 @@ from core.serial_worker import FPGALoader
 from core.depurador import (Alvo, ErroAlvo, detecta, nome_motivo, nome_excecao, acesso_memoria,
                             CarregadorDepurador, ServidorGDB, N_HWBP, RSN_BKP, RSN_EBREAK, RSN_WATCH,
                             CSR_MCAUSE, CSR_MTVAL, CSR_MINSTRET)
+from core.gdbserver import texto_identificacao
 from core.toolchain import bundled_bin_dir
 from core.connection_manager import ConnectionManager
 from core.paths import artifact_path
@@ -151,6 +152,7 @@ class MainController:
         self.view.request_clr_bkp.connect(self.handle_clr_bkp)
         self.view.request_del_bkp.connect(self.handle_del_bkp)
         self.view.editor.textChanged.connect(self.on_editor_changed)
+        self.view.request_arch.connect(self.on_arch_changed)
 
         if hasattr(self, 'io_view') or True:
             # Isso pode ser feito aqui ou logo após registrar a io_view no main.py
@@ -243,7 +245,7 @@ class MainController:
                 if logical_pc >= len(self.model.instructions):
                     self.model.halted = True
                 
-                self.view.update_hardware_ui(regs, self.model.memory, 0)
+                self.view.update_hardware_ui(regs, self.model.memory, self._estagio_placa())
                 self.view.highlight_line(self.model.get_current_line())
 
     def _sync_gdb(self):
@@ -280,8 +282,35 @@ class MainController:
         self.model.pc = logical_pc
         self.model.stage = 0
         self.model.halted = logical_pc >= len(self.model.instructions)
-        self.view.update_hardware_ui(regs[:32], memoria, 0)
+        self.view.update_hardware_ui(regs[:32], memoria, self._estagio_placa())
         self.view.highlight_line(self.model.get_current_line())
+
+    def _estagio_placa(self):
+        """Estágio aceso no modo placa: parado entre instruções, o multiciclo está no IF; no pipeline, os estágios
+        não são visíveis pelo depurador (um passo conclui uma instrução), e nenhum acende."""
+        return 0 if self.model.arch == "multi" else -1
+
+    def _identifica_placa(self):
+        """Lê o sysid (núcleo parado) e ajusta o emulador ao núcleo do bitstream."""
+        try:
+            ident = self.alvo.identifica()
+        except ErroAlvo:
+            return
+        if ident is None:
+            return
+        self.display_log(f"Placa: {texto_identificacao(ident)}.", "info")
+        arch = {"multiciclo": "multi", "pipeline": "pipeline"}.get(ident["nucleo"])
+        if arch:
+            self.model.set_arch(arch)
+            self.view.set_arch(arch, travado=True)
+
+    def on_arch_changed(self, arch):
+        """O usuário trocou o núcleo emulado (só no modo simulação: na placa, vale o do bitstream)."""
+        self.model.set_arch(arch)
+        if self.exec_mode == 'SIM':
+            self.handle_reset(self.view.editor.toPlainText())
+            nome = "pipeline de 5 estágios" if arch == "pipeline" else "multiciclo"
+            self.view.log(f">> Núcleo emulado: {nome}.", "#10b981")
 
     def _instrucoes_executadas(self):
         try:
@@ -447,14 +476,12 @@ class MainController:
                     except Exception as e:
                         print(f"Erro ao resetar hardware na troca de aba: {e}")
             
-            # 6. Zera completamente o estado interno do emulador de simulação local
-            self.model.regs = [0] * 32
-            self.model.pc = 0
-            self.model.stage = 0
-            self.model.halted = False
+            # 6. Zera completamente o estado interno do emulador de simulação local (inclusive o pipeline)
+            self.model.parse_code(self.view.editor.toPlainText())
             
             # Atualiza o painel de registradores e limpa o mapeamento de memória na interface
-            self.view.update_hardware_ui(self.model.regs, {}, 0)
+            self.view.update_hardware_ui(self.model.regs, {}, 0 if self.model.arch == "multi" else -1,
+                                         None if self.model.arch == "multi" else [("", -1)] * 5)
             
             # Retorna o estado operacional padrão para o modo de simulação local seguro
             self.exec_mode = 'SIM'
@@ -469,6 +496,8 @@ class MainController:
             self.view.mem_table.setRowCount(0)
             self.enderecos_mem = set()
             self.ultimo_mcause = 0
+            if self.tem_gdb:
+                self._identifica_placa()
             self._rearma_breakpoints()
             self._auto_sync() 
 
@@ -548,6 +577,18 @@ class MainController:
             self._check_code_changes() 
             if not self.model.halted:
                 success, msg, stage = self.model.clock_tick()
+                if self.model.arch == "pipeline":
+                    # Todos os estágios trabalham ao mesmo tempo: acende os ocupados e marca no editor a
+                    # instrução de cada um, com a cor do estágio
+                    self.view.update_hardware_ui(self.model.regs, self.model.memory, -1,
+                                                 self.model.pipeline_view())
+                    self.view.highlight_line(-1)
+                    if not success and self.run_timer.isActive():
+                        self.run_timer.stop()
+                        self.view.set_run_state(False)
+                    if msg:
+                        self.view.log(msg, "#cbd5e1")
+                    return
                 # Exibe o estágio que ACABOU de executar (o mesmo do log) e a linha
                 # da instrução dona desse estágio, e não o próximo estado da FSM.
                 # Ex.: 'j' acende IF -> ID -> EX na própria linha antes de saltar.
@@ -797,6 +838,8 @@ class MainController:
         self.run_timer.stop()
         self.view.set_run_state(False)
         self.model.parse_code(code_text)
+        vazio = [("", -1)] * 5 if self.model.arch == "pipeline" else None
+        self.view.update_hardware_ui(self.model.regs, {}, -1, vazio)
         self.view.clear_log()
         self.view.log(">> Emulador Resetado.", "#10b981")
 

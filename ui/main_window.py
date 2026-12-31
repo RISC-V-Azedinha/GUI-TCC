@@ -90,6 +90,8 @@ class RiscVEduApp(QMainWindow):
     @property
     def request_sync_fpga(self): return self.rv32i_view.request_sync_fpga 
     @property
+    def request_arch(self): return self.rv32i_view.request_arch
+    @property
     def editor(self): return self.rv32i_view.editor
     @property
     def progressBar(self): return self.rv32i_view.progressBar
@@ -100,8 +102,10 @@ class RiscVEduApp(QMainWindow):
         self.rv32i_view.clear_log()
     def set_run_state(self, is_running: bool): 
         self.rv32i_view.set_run_state(is_running)
-    def update_hardware_ui(self, regs: list, memory: dict, stage: int): 
-        self.rv32i_view.update_hardware_ui(regs, memory, stage)
+    def update_hardware_ui(self, regs: list, memory: dict, stage: int, pipe=None): 
+        self.rv32i_view.update_hardware_ui(regs, memory, stage, pipe)
+    def set_arch(self, arch: str, travado: bool = False):
+        self.rv32i_view.set_arch(arch, travado)
     def highlight_line(self, line_idx: int): 
         self.rv32i_view.highlight_line(line_idx)
 

@@ -7,7 +7,15 @@ class RISCV_Emulator:
     """
     Model (MVC): Responsável puramente pela lógica de negócio e simulação do hardware.
     """
-    def __init__(self) -> None:
+    ARCHS = ("multi", "pipeline")
+    STAGES = ("IF", "ID", "EX", "MEM", "WB")
+    WRITERS = ("li", "mv", "add", "addi", "lui", "lw")
+
+    def __init__(self, arch: str = "multi") -> None:
+        # Microarquitetura emulada: "multi" (a máquina de estados do multiciclo, um estágio por clock) ou
+        # "pipeline" (os 5 estágios ao mesmo tempo, com encaminhamento, bolha no load-use e previsão BTFN,
+        # como o núcleo rtl/core/pipeline do SoC)
+        self.arch: str = arch if arch in self.ARCHS else "multi"
         self.regs: List[int] = [0] * 32
         self.memory: Dict[int, int] = {}
         self.pc: int = 0
@@ -29,6 +37,17 @@ class RISCV_Emulator:
         self.instructions: List[str] = []
         self.line_map: Dict[int, int] = {} 
         self.halted: bool = False
+
+        # Contadores (os dois núcleos): ciclos de clock e instruções concluídas
+        self.cycles: int = 0
+        self.retired: int = 0
+
+        # Estado do pipeline: o conteúdo de cada estágio no último ciclo (None = bolha) e as decisões tomadas
+        # nele, que valem no ciclo seguinte
+        self.pipe: List = [None] * 5
+        self._stall: bool = False      # load-use: IF e ID seguram, EX recebe uma bolha
+        self._squash: int = 0          # quantos estágios mais novos (IF, depois ID) viram bolha
+        self._fetch_on: bool = True    # o wfi em ID para a busca
         
         self.abi: Dict[str, int] = {
             'zero':0, 'ra':1, 'sp':2, 'gp':3, 'tp':4, 't0':5, 't1':6, 't2':7,
@@ -45,13 +64,17 @@ class RISCV_Emulator:
         return 0
 
     def parse_mem_op(self, op_str: str) -> Tuple[int, int]:
-        match = re.match(r"(-?\d+)\((.*?)\)", op_str)
+        match = re.match(r"(-?(?:0x[0-9a-fA-F]+|\d+))\((.*?)\)", op_str)
         if match:
-            return int(match.group(1)), self.get_reg_idx(match.group(2))
+            return int(match.group(1), 0), self.get_reg_idx(match.group(2))
         return 0, 0
 
+    def set_arch(self, arch: str) -> None:
+        """Troca a microarquitetura emulada (o chamador refaz o parse_code para recomeçar)."""
+        self.arch = arch if arch in self.ARCHS else "multi"
+
     def parse_code(self, text: str) -> None:
-        self.__init__() 
+        self.__init__(self.arch)
         
         lines = text.split('\n')
         for line_idx, line in enumerate(lines):
@@ -78,7 +101,10 @@ class RISCV_Emulator:
         return self.line_map.get(self.exec_pc, -1)
 
     def clock_tick(self) -> Tuple[bool, str, int]:
+        if self.arch == "pipeline":
+            return self._tick_pipeline()
         if self.halted: return False, "", -1
+        self.cycles += 1
 
         current_stage = self.stage
         msg = ""
@@ -121,6 +147,8 @@ class RISCV_Emulator:
             msg = self.stage_writeback()
             self.stage = 0 
 
+        if self.stage == 0 and current_stage != 0:
+            self.retired += 1
         return True, msg, current_stage
 
     def stage_decode(self) -> str:
@@ -253,6 +281,189 @@ class RISCV_Emulator:
         else:
             self.pc += 1
             return "[ WB  ] Ciclo concluído. PC Avança."
+
+    # ==========================================================================================================
+    # PIPELINE DE 5 ESTÁGIOS
+    # ==========================================================================================================
+    #
+    # O mesmo comportamento do núcleo rtl/core/pipeline do SoC, no nível das instruções:
+    #   - uma instrução entra por ciclo, e cada estágio trabalha numa instrução diferente;
+    #   - encaminhamento EX/MEM -> EX e MEM/WB -> EX: a dependência de uma instrução da ULA não custa ciclos;
+    #   - load-use: a instrução que usa o resultado de um lw logo em seguida espera um ciclo (bolha em EX);
+    #   - j e desvios para trás (previstos tomados, BTFN) redirecionam a busca em ID: 1 ciclo perdido;
+    #   - desvios são decididos em EX; previsão errada descarta as 2 instruções buscadas no caminho errado.
+    # A busca é mostrada em um ciclo (no núcleo, a fila de busca esconde o segundo ciclo da BRAM).
+
+    def _decode(self, idx: int) -> dict:
+        """Decodifica a instrução idx num registro de pipeline (sem ler registradores: isso fica para o EX)."""
+        text = self.instructions[idx]
+        parts = text.replace(',', ' ').split()
+        op = parts[0].lower()
+        d = {"idx": idx, "text": text, "op": op, "rd": 0, "rs1": 0, "rs2": 0, "imm": 0, "target": idx + 1,
+             "pred": False, "result": 0, "addr": 0, "store": 0}
+        try:
+            if op == 'lui':
+                d["rd"], d["imm"] = self.get_reg_idx(parts[1]), int(parts[2], 0) << 12
+            elif op == 'li':
+                d["rd"], d["imm"] = self.get_reg_idx(parts[1]), int(parts[2], 0)
+            elif op == 'mv':
+                d["rd"], d["rs1"] = self.get_reg_idx(parts[1]), self.get_reg_idx(parts[2])
+            elif op == 'add':
+                d["rd"], d["rs1"], d["rs2"] = (self.get_reg_idx(parts[1]), self.get_reg_idx(parts[2]),
+                                               self.get_reg_idx(parts[3]))
+            elif op == 'addi':
+                d["rd"], d["rs1"], d["imm"] = (self.get_reg_idx(parts[1]), self.get_reg_idx(parts[2]),
+                                               int(parts[3], 0))
+            elif op == 'lw':
+                d["rd"] = self.get_reg_idx(parts[1])
+                d["imm"], d["rs1"] = self.parse_mem_op(parts[2])
+            elif op == 'sw':
+                d["rs2"] = self.get_reg_idx(parts[1])
+                d["imm"], d["rs1"] = self.parse_mem_op(parts[2])
+            elif op == 'j':
+                d["target"] = self.labels.get(parts[1], idx + 1)
+            elif op in ('beq', 'bne'):
+                d["rs1"], d["rs2"] = self.get_reg_idx(parts[1]), self.get_reg_idx(parts[2])
+                d["target"] = self.labels.get(parts[3], idx + 1)
+        except Exception:
+            d["op"] = "nop"
+        if op not in self.WRITERS:
+            d["rd"] = 0
+        return d
+
+    def _reads(self, d: dict) -> Tuple[int, ...]:
+        """Registradores que a instrução lê."""
+        if d["op"] in ('mv', 'addi', 'lw'):
+            return (d["rs1"],)
+        if d["op"] in ('add', 'sw', 'beq', 'bne'):
+            return (d["rs1"], d["rs2"])
+        return ()
+
+    def pipeline_view(self) -> List[Tuple[str, int]]:
+        """O que está em cada estágio no último ciclo: (instrução ou '', linha do editor ou -1)."""
+        out = []
+        for d in self.pipe:
+            if d is None:
+                out.append(("", -1))
+            else:
+                out.append((d["text"], self.line_map.get(d["idx"], -1)))
+        return out
+
+    def _tick_pipeline(self) -> Tuple[bool, str, int]:
+        if self.halted:
+            return False, "", -1
+        prev = list(self.pipe)
+        ev: List[str] = []
+
+        # 1. Conteúdo deste ciclo, a partir do anterior e das decisões tomadas nele
+        for i in range(self._squash):
+            prev[i] = None
+        self._squash = 0
+        if self._stall:
+            cur = [prev[0], prev[1], None, prev[2], prev[3]]
+            self._stall = False
+        else:
+            fetched = None
+            if self._fetch_on and self.pc < len(self.instructions):
+                fetched = self._decode(self.pc)
+                self.pc += 1
+            cur = [fetched, prev[0], prev[1], prev[2], prev[3]]
+        self.pipe = cur
+
+        if all(d is None for d in cur):
+            self.halted = True
+            cpi = self.cycles / self.retired if self.retired else 0
+            return False, (f"Pipeline vazio: fim da execução. {self.retired} instruções em {self.cycles} ciclos "
+                           f"(CPI {cpi:.2f})."), -1
+        self.cycles += 1
+        f_id, f_ex, f_mem, f_wb = cur[1], cur[2], cur[3], cur[4]
+
+        # 2. WB: escreve o banco (na primeira metade do ciclo: o ID do mesmo ciclo já lê o valor novo)
+        if f_wb is not None:
+            self.retired += 1
+            if f_wb["rd"] != 0:
+                self.regs[f_wb["rd"]] = f_wb["result"]
+                ev.append(f"WB: x{f_wb['rd']} = {f_wb['result']}")
+            if f_wb["op"] == 'wfi':
+                self.halted = True
+                ev.append("WB: wfi concluído, núcleo parado")
+
+        # 3. MEM: acesso à memória de dados
+        if f_mem is not None:
+            if f_mem["op"] == 'lw':
+                f_mem["result"] = self.memory.setdefault(f_mem["addr"], 0)
+                ev.append(f"MEM: lê Mem[{f_mem['addr']}] = {f_mem['result']}")
+            elif f_mem["op"] == 'sw':
+                self.memory[f_mem["addr"]] = f_mem["store"]
+                ev.append(f"MEM: Mem[{f_mem['addr']}] <- {f_mem['store']}")
+
+        # 4. EX: operandos pelo encaminhamento, ULA e decisão dos desvios
+        if f_ex is not None:
+            def operando(r: int) -> int:
+                if r == 0:
+                    return 0
+                if f_mem is not None and f_mem["rd"] == r:
+                    ev.append(f"encaminhamento EX/MEM -> EX: x{r} = {f_mem['result']} (de '{f_mem['text']}')")
+                    return f_mem["result"]
+                if f_wb is not None and f_wb["rd"] == r:
+                    ev.append(f"encaminhamento MEM/WB -> EX: x{r} = {f_wb['result']} (de '{f_wb['text']}')")
+                    return f_wb["result"]
+                return self.regs[r]
+            op = f_ex["op"]
+            le = self._reads(f_ex)
+            a = operando(f_ex["rs1"]) if len(le) >= 1 else 0
+            b = operando(f_ex["rs2"]) if len(le) == 2 else 0
+            if op in ('lui', 'li'):
+                f_ex["result"] = f_ex["imm"]
+            elif op == 'mv':
+                f_ex["result"] = a
+            elif op == 'add':
+                f_ex["result"] = a + b
+            elif op == 'addi':
+                f_ex["result"] = a + f_ex["imm"]
+            elif op in ('lw', 'sw'):
+                f_ex["addr"] = (a + f_ex["imm"]) & ~3
+                f_ex["store"] = b
+            elif op in ('beq', 'bne'):
+                taken = (a == b) if op == 'beq' else (a != b)
+                if taken != f_ex["pred"]:
+                    self.pc = f_ex["target"] if taken else f_ex["idx"] + 1
+                    self._squash = 2
+                    self._fetch_on = True
+                    ev.append(f"EX: '{f_ex['text']}' {'tomado' if taken else 'não tomado'}, previsão errada: "
+                              "descarta as 2 instruções de trás (2 ciclos perdidos)")
+                else:
+                    ev.append(f"EX: '{f_ex['text']}' {'tomado' if taken else 'não tomado'}, previsão certa")
+
+        # 5. ID: detecção do load-use e redirecionamento do j e dos desvios para trás
+        if f_id is not None and self._squash == 0:
+            if (f_ex is not None and f_ex["op"] == 'lw' and f_ex["rd"] != 0
+                    and f_ex["rd"] in self._reads(f_id)):
+                self._stall = True
+                ev.append(f"load-use: '{f_id['text']}' precisa de x{f_ex['rd']} do lw; espera 1 ciclo "
+                          "(bolha em EX)")
+            elif f_id["op"] == 'j':
+                self.pc, self._squash = f_id["target"], 1
+                ev.append(f"ID: j redireciona a busca para a instrução {f_id['target']} (1 ciclo perdido)")
+            elif f_id["op"] in ('beq', 'bne') and f_id["target"] <= f_id["idx"]:
+                f_id["pred"] = True
+                self.pc, self._squash = f_id["target"], 1
+                ev.append(f"ID: desvio para trás, previsto tomado (BTFN): busca no alvo (1 ciclo perdido)")
+            elif f_id["op"] == 'wfi':
+                self._fetch_on, self._squash = False, 1
+                ev.append("ID: wfi, a busca para")
+
+        nomes = []
+        for nome, d in zip(self.STAGES, cur):
+            nomes.append(f"{nome} {d['text'] if d else '—'}")
+        msg = f"[C{self.cycles:>3}] " + "  |  ".join(nomes)
+        if ev:
+            msg += "<br>" + "<br>".join("&nbsp;&nbsp;&nbsp;&nbsp;↳ " + e for e in ev)
+        if self.halted:
+            cpi = self.cycles / self.retired if self.retired else 0
+            msg += (f"<br>&nbsp;&nbsp;&nbsp;&nbsp;Fim: {self.retired} instruções em {self.cycles} ciclos "
+                    f"(CPI {cpi:.2f}).")
+        return True, msg, -1
 
     # --- MÉTODOS DE PAYLOAD (MANTIDOS) ---
     def get_binary_image(self, instructions_list):
