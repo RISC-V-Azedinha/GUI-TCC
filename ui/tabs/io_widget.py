@@ -273,9 +273,9 @@ void main() {
         self.mem_table.horizontalHeader().setFixedHeight(28)
         
         data = [
-            ("0x2000_0000", "PMOD JA..JD", "R/W"),
-            ("0x2000_0100", "LED / SW / BTN", "R/W"),
-            ("0x2000_0200", "7-SEG / RGB", "R/W"),
+            ("0x1000_2000", "PMOD JA..JD", "R/W"),
+            ("0x1000_2100", "LED / SW / BTN", "R/W"),
+            ("0x1000_2200", "7-SEG / RGB", "R/W"),
             ("0x1000_0000", "UART_DATA", "R/W")
         ]
         

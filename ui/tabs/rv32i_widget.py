@@ -4,7 +4,7 @@ from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
                              QPushButton, QLabel, QPlainTextEdit, QTextEdit, 
                              QFrame, QSplitter, QTableWidget, QTableWidgetItem, 
                              QHeaderView, QAbstractItemView, 
-                             QProgressBar, QSizePolicy, QMenu, QAction) 
+                             QProgressBar, QSizePolicy, QMenu, QAction, QComboBox) 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QTextFormat, QTextCursor
 import qtawesome as qta
@@ -27,6 +27,7 @@ class RV32IWidget(QWidget):
     request_set_bkp = pyqtSignal(int)
     request_clr_bkp = pyqtSignal()
     request_del_bkp = pyqtSignal(int)
+    request_arch = pyqtSignal(str)      # "multi" ou "pipeline"
 
     def __init__(self):
         super().__init__()
@@ -36,6 +37,7 @@ class RV32IWidget(QWidget):
         
         # 1. Pipeline
         pipeline_frame = QFrame()
+        self.pipeline_frame = pipeline_frame
         pipeline_frame.setStyleSheet("background-color: #0B0D12; border: 1px solid #2A2F3A; border-radius: 4px; padding: 2px;")
         pipeline_frame.setFixedHeight(34)
         pipeline_frame.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -49,10 +51,21 @@ class RV32IWidget(QWidget):
             lbl = QLabel(s)
             lbl.setAlignment(Qt.AlignCenter)
             lbl.setProperty("class", "PipelineStage")
-            lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            # Ignored: o texto da instrução (no pipeline) não alarga o painel
+            lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
             self.stage_labels.append(lbl)
             pipe_layout.addWidget(lbl)
             
+        # Núcleo emulado: o multiciclo (um estágio por clock) ou o pipeline (os 5 estágios ao mesmo tempo). No
+        # modo placa, a escolha segue o núcleo do bitstream (lido do sysid)
+        self.arch_combo = QComboBox()
+        self.arch_combo.addItem("Multiciclo", "multi")
+        self.arch_combo.addItem("Pipeline", "pipeline")
+        self.arch_combo.setToolTip("Microarquitetura emulada. No modo placa, segue o núcleo do bitstream.")
+        self.arch_combo.setFixedHeight(30)
+        self.arch_combo.currentIndexChanged.connect(
+            lambda _: self.request_arch.emit(self.arch_combo.currentData()))
+
         # 2. Botões de Emulação
         self.btn_reset = QPushButton(" Reset")
         self.btn_reset.setIcon(qta.icon('fa5s.sync-alt', color='#f8fafc'))
@@ -116,6 +129,10 @@ class RV32IWidget(QWidget):
         self.mode_indicator.setStyleSheet("color: #3b82f6; font-weight: bold; padding-left: 8px; background: transparent;")
         top_editor_layout.addWidget(self.mode_indicator)
         top_editor_layout.addStretch()
+        arch_label = QLabel("Núcleo:")
+        arch_label.setStyleSheet("color:#8B9BB4; background-color: transparent;")
+        top_editor_layout.addWidget(arch_label)
+        top_editor_layout.addWidget(self.arch_combo)
         top_editor_layout.addWidget(self.btn_reset)
         top_editor_layout.addWidget(self.btn_step)
         top_editor_layout.addWidget(self.btn_run)
@@ -219,7 +236,7 @@ class RV32IWidget(QWidget):
         self.console.setViewportMargins(15, 0, 0, 0)
         self.console.setReadOnly(True)
         self.console.setFixedHeight(140)
-        self.console.append(">> Ambiente Emulador Multiciclo Inicializado com Sucesso.")
+        self.console.append(">> Ambiente Emulador Inicializado com Sucesso (núcleo multiciclo).")
         w_layout.addWidget(self.console)
         
         # Setup do Context Menu para Breakpoints
@@ -227,6 +244,7 @@ class RV32IWidget(QWidget):
         self.editor.customContextMenuRequested.connect(self.show_editor_menu)
         self.bkp_lines = set()          # Linhas com breakpoint (até 4 no bitstream v2.1+, 1 nos anteriores)
         self.current_exec_line = -1
+        self.pipe_lines = []            # Pipeline: (linha, estágio) das instruções em andamento
 
     def _section_title(self, icon_name: str, text: str) -> QHBoxLayout:
         """Título de painel no mesmo padrão do cabeçalho do editor (ícone flat + texto)."""
@@ -268,6 +286,7 @@ class RV32IWidget(QWidget):
             self.mode_indicator.setText("MODO: SIMULAÇÃO LOCAL")
             self.mode_indicator.setStyleSheet("color: #3b82f6; font-weight: bold; padding-left: 8px; background: transparent;")
             self.mem_widget.setVisible(True) # Mostra a memória na simulação
+            self.arch_combo.setEnabled(True)  # Na simulação, o usuário escolhe o núcleo
 
     def set_run_state(self, is_running: bool):
         """Altera o texto, ícone e cor do botão para refletir o estado."""
@@ -298,12 +317,39 @@ class RV32IWidget(QWidget):
 
 # Dentro da classe RV32IWidget em ui/main_window.py
 
-    def update_hardware_ui(self, regs: list, memory: dict, stage: int):
-        # Atualiza Labels de Pipeline
+    STAGE_NAMES = ("IF", "ID", "EX", "MEM", "WB")
+    STAGE_COLORS = ("#38bdf8", "#818cf8", "#c084fc", "#f472b6", "#fb923c")   # As cores do log
+
+    def set_arch(self, arch: str, travado: bool = False):
+        """Mostra o núcleo escolhido sem emitir request_arch; travado = escolhido pela placa."""
+        self.arch_combo.blockSignals(True)
+        self.arch_combo.setCurrentIndex(max(0, self.arch_combo.findData(arch)))
+        self.arch_combo.blockSignals(False)
+        self.arch_combo.setEnabled(not travado)
+
+    def update_hardware_ui(self, regs: list, memory: dict, stage: int, pipe=None):
+        """stage: o estágio aceso no multiciclo (-1: nenhum). pipe: no pipeline, (instrução, linha) de cada
+        estágio; acende todos os ocupados, com o mnemônico da instrução, e marca as linhas no editor."""
         for i, lbl in enumerate(self.stage_labels):
-            lbl.setProperty("class", "PipelineStageActive" if i == stage else "PipelineStage")
+            if pipe is not None:
+                texto = pipe[i][0]
+                lbl.setText(f"{self.STAGE_NAMES[i]}<br><span style='font-size:7pt; font-weight:normal;'>"
+                            f"{texto.split()[0]}</span>" if texto else self.STAGE_NAMES[i])
+                lbl.setToolTip(texto)
+                lbl.setStyleSheet("padding: 2px 0px;")       # Sem o recuo lateral: cabe o mnemônico
+                ativo = bool(texto)
+            else:
+                lbl.setText(self.STAGE_NAMES[i])
+                lbl.setToolTip("")
+                lbl.setStyleSheet("")
+                ativo = i == stage
+            lbl.setProperty("class", "PipelineStageActive" if ativo else "PipelineStage")
             lbl.style().unpolish(lbl)
             lbl.style().polish(lbl)
+        # No pipeline, duas linhas por estágio: o nome e a instrução
+        self.pipeline_frame.setFixedHeight(50 if pipe is not None else 34)
+        self.pipe_lines = [(linha, i) for i, (_, linha) in enumerate(pipe) if linha >= 0] if pipe else []
+        self.update_editor_highlights()
 
         # Atualiza Registradores
         for i in range(32):
@@ -350,8 +396,20 @@ class RV32IWidget(QWidget):
             sel_bkp.cursor = cursor
             selections.append(sel_bkp)
 
-        # 2. Pinta a Linha de Execução Atual do PC (Azul Escuro)
-        if self.current_exec_line >= 0:
+        # 2. Pipeline: cada instrução em andamento com a cor do seu estágio (a mais nova por cima)
+        for linha, estagio in sorted(self.pipe_lines, key=lambda p: -p[1]):
+            sel = QTextEdit.ExtraSelection()
+            cor = QColor(self.STAGE_COLORS[estagio])
+            cor.setAlpha(60)
+            sel.format.setBackground(cor)
+            sel.format.setProperty(QTextFormat.FullWidthSelection, True)
+            cursor = self.editor.textCursor()
+            cursor.setPosition(self.editor.document().findBlockByNumber(linha).position())
+            sel.cursor = cursor
+            selections.append(sel)
+
+        # 3. Pinta a Linha de Execução Atual do PC (Azul Escuro)
+        if self.current_exec_line >= 0 and not self.pipe_lines:
             sel_exec = QTextEdit.ExtraSelection()
             if self.current_exec_line in self.bkp_lines:
                 sel_exec.format.setBackground(QColor("#4c1d95")) 

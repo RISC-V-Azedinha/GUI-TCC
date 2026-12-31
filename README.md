@@ -2,11 +2,11 @@
 
 Aplicação desktop (PyQt5) para ensino de Arquitetura de Computadores e Sistemas Embarcados, combinando **simulação de software** e **execução em hardware real** (FPGA) sobre um SoC RISC-V.
 
-Cada aba da interface é um experimento independente, cobrindo desde o datapath de um processador multiciclo até a inferência de uma rede neural acelerada por uma NPU dedicada:
+Cada aba da interface é um experimento independente, cobrindo desde o datapath de um processador multiciclo ou em pipeline até a inferência de uma rede neural acelerada por uma NPU dedicada:
 
 | Aba | Módulo | Foco |
 |---|---|---|
-| **RV32I** | `ui/tabs/rv32i_widget.py` | Datapath multiciclo (IF/ID/EX/MEM/WB), registradores, breakpoints |
+| **RV32I** | `ui/tabs/rv32i_widget.py` | Datapath multiciclo ou pipeline de 5 estágios (IF/ID/EX/MEM/WB), registradores, breakpoints |
 | **I/O** | `ui/tabs/io_widget.py` | GPIO/UART mapeados em memória, compilação C → FPGA |
 | **DMA** | `ui/tabs/dma_widget.py` | Arbitragem de barramento, Burst/Cycle Stealing/Round-Robin/Weighted |
 | **OS Console** | `ui/tabs/os_console_widget.py` | Multitarefa preemptiva (CLINT/PLIC), heap e desfragmentação |
@@ -33,7 +33,16 @@ GUI-TCC/
 
 A versão pronta para Windows está na página de [Releases](https://github.com/RISC-V-Azedinha/GUI-TCC/releases): baixe o `GUI-TCC-windows-x64.zip`, extraia e execute `GUI-TCC.exe` (não é preciso instalar Python).
 
-> ⚠️ Os binários deste repositório (`artifacts/cnn_server.bin`, `artifacts/kernel.bin`) e o laboratório de I/O usam o GPIO novo (portas com direção + pino, displays de 7 segmentos e LEDs RGB) e os recursos da NPU do SoC RISC-V **v2.0 ou posterior** (o `cnn_server.bin` é o da v2.1). A depuração descrita abaixo precisa da **v2.1**. Grave na FPGA o bitstream de uma dessas versões ([releases do RISC-V](https://github.com/RISC-V-Azedinha/RISC-V/releases)).
+> ⚠️ Os binários deste repositório (`artifacts/cnn_server.bin`, `artifacts/kernel.bin`) e os endereços do laboratório de I/O seguem o mapa de memória do SoC RISC-V **v3.0 ou posterior** (GPIO em `0x1000_2000`, VGA em `0x2000_0000`, NPU em `0x2002_0000`). Grave na FPGA o bitstream da v3.0, com o núcleo multiciclo ou o pipeline ([releases do RISC-V](https://github.com/RISC-V-Azedinha/RISC-V/releases)). Com um bitstream v2.x, use a versão anterior da GUI.
+
+### Multiciclo ou pipeline
+
+A aba RV32I emula os dois núcleos do SoC, escolhidos em **Núcleo**, no alto do editor:
+
+- **Multiciclo:** cada clock executa um estágio da instrução atual, na máquina de estados do núcleo multiciclo (3 a 5 ciclos por instrução).
+- **Pipeline:** cada clock avança os 5 estágios ao mesmo tempo, cada um numa instrução diferente. A faixa de estágios mostra a instrução de cada um, o editor marca cada uma com a cor do seu estágio, e o console explica os eventos do ciclo: o encaminhamento (EX/MEM → EX e MEM/WB → EX), a bolha do *load-use*, a previsão estática BTFN (o `j` e os desvios para trás redirecionam em ID) e o descarte quando a previsão erra. No fim, o console mostra o CPI.
+
+No modo placa, a GUI lê o núcleo do bitstream (pelo `sysid`) ao enviar o programa e trava a escolha nele. Na placa, um passo executa uma instrução inteira nos dois núcleos, porque o depurador para o núcleo entre instruções.
 
 No laboratório de I/O, o código em C pode usar a HAL de GPIO do BSP (`#include "hal/hal_gpio.h"`): `hal_gpio_set_dir`, `hal_gpio_write`, `hal_gpio_read`, `hal_leds_write`, `hal_seg7_write_dec`, `hal_rgb_set` etc.
 

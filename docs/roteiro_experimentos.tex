@@ -466,7 +466,7 @@ mesmo) e \cod{beq}/\cod{bne}/\cod{j} decidem o próximo PC em EX e voltam para I
 \begin{codigo}[language=riscv]
 .global _start
 _start:
-    lui s0, 0x20000      
+    lui s0, 0x10002      
     li s1, 46            
     lui s2, 0x00400      
 main_loop:
@@ -474,7 +474,7 @@ main_loop:
     li t1, 1             
     li t2, 1             
 fib_loop:
-    sw t0, 0(s0)         
+    sw t0, 0x104(s0)     
     add t4, t0, t1       
     mv t0, t1            
     mv t1, t4            
@@ -485,7 +485,8 @@ fib_loop:
 \vspace{3mm}
 \end{minipage}
 \tradeoff{a FSM é simples e a ULA é compartilhada entre estágios, o que economiza área de silício; em troca,
-cada instrução gasta vários ciclos (CPI $> 1$). Um pipeline busca CPI próximo de 1, com controle bem mais complexo.}
+cada instrução gasta vários ciclos (CPI $> 1$). O pipeline (o núcleo padrão do SoC, também emulado na GUI) chega perto
+de CPI 1, com controle bem mais complexo: encaminhamento, bolhas e previsão de desvios.}
 \end{conceito}
 
 \begin{faca}
@@ -495,12 +496,16 @@ cada instrução gasta vários ciclos (CPI $> 1$). Um pipeline busca CPI próxim
   \item Clique uma vez em \btn{Step (Clock)}: o estágio \gui{IF} se apaga e \gui{ID} acende na barra de estágios.
   \item Continue clicando até completar uma iteração do ciclo --- atente-se às intruções \cod{sw}, \cod{bne} e \cod{add}. A cada ciclo, leia a mensagem no \gui{OS Console / Execution Log} e observe o \gui{Banco de Registradores (RegFile)}: valores alterados ficam em laranja.
   \item Na sequência, pressione o botão \btn{Run} para executar continuamente a simulação e \btn{Pause} para interromper a execução. O botão \btn{Reset} reinicia a simulação e volta para o ponto de entrada do programa \cod{\_start}.
+  \item Troque o \gui{Núcleo} (acima do editor) para \gui{Pipeline} e avance alguns ciclos com \btn{Step (Clock)}: agora os
+        cinco estágios trabalham ao mesmo tempo, cada um numa instrução (marcada no editor com a cor do estágio). O console
+        explica o encaminhamento de resultados entre instruções e o desvio \cod{bne}, previsto tomado em ID. No fim de uma
+        iteração, compare os ciclos com os do multiciclo. Volte para \gui{Multiciclo} antes de seguir.
   \item Clique em \btn{Upload FPGA}, aguarde a barra de progresso. O indicador passa para \gui{MODO: FPGA (HARDWARE)}.
   \item Agora, os botões de controle da execução conversam diretamente com o módulo \gui{Debug Controller} da placa. Ele permite a: execução sequêncial (cada instrução); a leitura dos registradores internos do processador; a configuração de \gui{breakpoints}; e a reinicialização da execução. Esse mecanismo foi implementado em hardware digital para que não interfira na execução do código do usuário.
   \item Ao pressionar o botão \btn{Run}, o hardware entra em modo de \gui{execução livre}. Neste momento, você verá os LEDs da placa aparentemente estáticos --- pois a execução é muito mais rápida do que somos capazes de perceber. 
-  \item Para lidar com isso, clique com o botão direito na linha \cod{sw t0, 0(s0)} e escolha \gui{Toggle Breakpoint nesta linha}.
+  \item Para lidar com isso, clique com o botão direito na linha \cod{sw t0, 0x104(s0)} e escolha \gui{Toggle Breakpoint nesta linha}.
   \item Clique em \btn{Run} para atualizar. Agora a execução deve avançar sozinha e parar no breakpoint, uma vez por iteração do laço. Repita algumas vezes, e agora você será capaz de perceber os números da sequência em binário através dos LEDs da placa. Observe também os registradores temporários \cod{t1} (\cod{x6}) e \cod{t0} (\cod{x5}) na tabela \gui{Banco de Registradores (RegFile)}.
-  \item Clique com o botão direito novamente na linha \cod{sw t0, 0(s0)} e selecione \gui{Limpar Breakpoint}, clique em \btn{Run} e perceba que a execução volta ao comportamento anterior.
+  \item Clique com o botão direito novamente na linha \cod{sw t0, 0x104(s0)} e selecione \gui{Limpar Breakpoint}, clique em \btn{Run} e perceba que a execução volta ao comportamento anterior.
   \item Para voltar ao \gui{MODO: SIMULAÇÃO LOCAL}, basta pressionar o botão \btn{Disconnect HW}.
 \end{passos}
 \end{faca}
@@ -529,9 +534,9 @@ A UART é serial e assíncrona (não compartilha clock) e o driver espera o tran
 \end{minipage}\hfill
 \begin{minipage}[t]{0.46\linewidth}\vspace{0pt}
 \begin{codigo}[language=C, emph={GPIO_BASE,REG_LEDS,REG_UART_STATUS,UART_TX_BUSY}, morekeywords={uint32_t,volatile}]
-#define GPIO_BASE 0x20000000
+#define GPIO_BASE 0x10002000
 #define REG_LEDS  (*(volatile uint32_t *) \
-                   (GPIO_BASE + 0x00))
+                   (GPIO_BASE + 0x104))
 
 void uart_putc(char c) {
     /* espera ocupada (polling) */
@@ -548,21 +553,22 @@ custo de hardware e tratamento de contexto (experimento 4). A UART é lenta, mas
 \begin{passos}
   \item Abra a aba \gui{I/O}. O modo é fixo em \gui{HARDWARE (GCC TOOLCHAIN)}: não há simulação, o código é compilado por
         um GCC real para RISC-V e executado na FPGA.
-  \item No editor \gui{FIRMWARE EM C}, localize as definições de \cod{REG\_LEDS}, \cod{REG\_SW} e dos registradores da UART.
-  \item Associe cada linha da \gui{SOC MEMORY MAP} (\cod{GPIO\_LED\_DATA}, \cod{GPIO\_SW\_DATA}, \cod{GPIO\_HEX\_DATA},
-        \cod{UART\_TX\_DATA}) ao \cod{\#define} correspondente e observe a coluna \gui{Type} (RO/WO).
+  \item No editor \gui{FIRMWARE EM C}, localize a função \cod{uart\_putc} (que escreve direto nos registradores da UART)
+        e as chamadas da HAL do GPIO: \cod{hal\_leds\_write}, \cod{hal\_gpio\_read} e \cod{hal\_seg7\_write\_dec}.
+  \item Associe cada linha da \gui{SOC MEMORY MAP} (\gui{PMOD JA..JD}, \gui{LED / SW / BTN}, \gui{7-SEG / RGB},
+        \gui{UART\_DATA}) às funções que a usam. A tabela A.2 do apêndice detalha os registradores de cada porta do GPIO.
   \item Clique em \btn{Compile \& Flash FPGA} e acompanhe a saída do GCC no console inferior.
   \item Após a mensagem de sucesso, observe o \gui{INTERACTIVE UART CONSOLE} recebendo a sequência de Fibonacci e os LEDs da
         placa mostrando o mesmo número (\cod{nextTerm}).
-  \item Reduza o delay \cod{for (i = 0; i < 100000; i++)} do laço de Fibonacci (por exemplo, para \cod{10000}), grave de
-        novo e compare o terminal e os LEDs.
+  \item Reduza o \cod{delay(800000)} do laço de Fibonacci (por exemplo, para \cod{10000}), grave de novo e compare o
+        terminal e os LEDs.
 \end{passos}
 \end{faca}
 
 \begin{discuta}
   \item O que chega primeiro ao novo valor: os LEDs ou o texto no terminal? O que isso revela sobre GPIO e UART?
         \esperado{Os LEDs: a escrita em \texttt{REG\_LEDS} é paralela e instantânea, enquanto a UART transmite bit a bit.}
-  \item Por que \cod{GPIO\_SW\_DATA} é somente leitura (RO)?
+  \item Por que o registrador \cod{IN} da porta das chaves (\cod{0x1000\_2140}) é somente leitura (RO)?
         \esperado{As chaves são RO porque o valor é imposto pelo mundo físico, não pela CPU.}
   \item Ao reduzir o delay, algum dado se perdeu? A 921600 baud em 8N1 (10 bits por caractere), quanto tempo leva
       uma linha de 11 caracteres, e quantos ciclos de clock (100 MHz) a CPU passa presa no \cod{while}?
@@ -572,7 +578,7 @@ custo de hardware e tratamento de contexto (experimento 4). A UART é lenta, mas
       \approx 11\,944$ ciclos de clock presos no \cod{while}.}
 \end{discuta}
 \borda{a UART é o canal de depuração de quase todo embarcado e é por ela que as imagens chegam à NPU no experimento 7.
-O mesmo MMIO usado nos LEDs (\cod{0x2...}) programa a DMA (\cod{0x4...}) e a NPU (\cod{0x9...}).}
+O mesmo MMIO usado nos LEDs (\cod{0x1000\_2...}) programa a DMA (\cod{0x1000\_4...}) e a NPU (\cod{0x2002\_0...}).}
 
 % ------------------------------ 03 -------------------------------------
 \estacao{vermelho}{03}{Acesso Direto à Memória (DMA)}{DMA}{Simulação}{5 min}
@@ -951,32 +957,54 @@ instruções comuns de \cod{lw}/\cod{sw} nos endereços abaixo (E/S mapeada em m
 \rowcolor{painelB}{\footnotesize\bfseries\color{titulo}Nome} & {\footnotesize\bfseries\color{titulo}Endereço base} &
 {\footnotesize\bfseries\color{titulo}Endereço final} & {\footnotesize\bfseries\color{titulo}Tamanho} &
 {\footnotesize\bfseries\color{titulo}Descrição} \\ \hline
-\textbf{\color{laranja}Boot ROM} & \cod{0x0000\_0000} & \cod{0x0000\_0FFF} & 4 KB   & Memória apenas de leitura de inicialização (\emph{bootloader}) \\ \hline
-{\color{suave}Reservado}         & \cod{0x0000\_1000} & \cod{0x07FF\_FFFF} & $\sim$128 MB & {\color{suave}Espaço não utilizado} \\ \hline
-\textbf{\color{verde}UART}       & \cod{0x1000\_0000} & \cod{0x1000\_FFFF} & 64 KB  & Controlador UART (comunicação serial) \\ \hline
-\textbf{\color{verde}GPIO}       & \cod{0x2000\_0000} & \cod{0x2000\_FFFF} & 64 KB  & Pinos de entrada/saída de propósito geral \\ \hline
-\textbf{\color{verde}VGA}        & \cod{0x3000\_0000} & \cod{0x3001\_FFFF} & 128 KB & Controlador de vídeo (VRAM) \\ \hline
-\textbf{\color{azul}DMA}         & \cod{0x4000\_0000} & \cod{0x4000\_FFFF} & 64 KB  & Controlador de acesso direto à memória \\ \hline
-\textbf{\color{roxo}CLINT}       & \cod{0x5000\_0000} & \cod{0x5000\_FFFF} & 64 KB  & \emph{Core Local Interrupt Controller} \\ \hline
-\textbf{\color{roxo}PLIC}        & \cod{0x6000\_0000} & \cod{0x6003\_FFFF} & 256 KB & \emph{Platform-Level Interrupt Controller} \\ \hline
-{\color{suave}Reservado}         & \cod{0x7000\_0000} & \cod{0x7FFF\_FFFF} & 256 MB & {\color{suave}Espaço não utilizado} \\ \hline
+\textbf{\color{laranja}Boot ROM} & \cod{0x0000\_0000} & \cod{0x0000\_1FFF} & 8 KB   & Memória apenas de leitura de inicialização (\emph{bootloader}) \\ \hline
+\textbf{\color{verde}UART}       & \cod{0x1000\_0000} & \cod{0x1000\_0FFF} & 4 KB   & Controlador UART (comunicação serial pelo USB) \\ \hline
+\textbf{\color{verde}UART2}      & \cod{0x1000\_1000} & \cod{0x1000\_1FFF} & 4 KB   & Segunda UART, no Pmod JA \\ \hline
+\textbf{\color{verde}GPIO}       & \cod{0x1000\_2000} & \cod{0x1000\_2FFF} & 4 KB   & Pinos de entrada/saída de propósito geral \\ \hline
+\textbf{\color{verde}Cartão SD}  & \cod{0x1000\_3000} & \cod{0x1000\_3FFF} & 4 KB   & Controlador SPI do cartão microSD \\ \hline
+\textbf{\color{azul}DMA}         & \cod{0x1000\_4000} & \cod{0x1000\_4FFF} & 4 KB   & Controlador de acesso direto à memória \\ \hline
+\textbf{\color{roxo}CLINT}       & \cod{0x1000\_5000} & \cod{0x1000\_5FFF} & 4 KB   & \emph{Core Local Interrupt Controller} \\ \hline
+\textbf{\color{roxo}ID do SoC}   & \cod{0x1000\_6000} & \cod{0x1000\_6FFF} & 4 KB   & Versão, relógio, núcleo e periféricos do \emph{bitstream} \\ \hline
+\textbf{\color{roxo}PLIC}        & \cod{0x1040\_0000} & \cod{0x107F\_FFFF} & 4 MB   & \emph{Platform-Level Interrupt Controller} \\ \hline
+\textbf{\color{verde}VGA}        & \cod{0x2000\_0000} & \cod{0x2001\_FFFF} & 128 KB & Controlador de vídeo (VRAM) \\ \hline
+\textbf{\color{roxo}NPU}         & \cod{0x2002\_0000} & \cod{0x2002\_0FFF} & 4 KB   & \emph{Neural Processing Unit} \\ \hline
 \textbf{\color{laranja}RAM}      & \cod{0x8000\_0000} & \cod{0x8003\_FFFF} & 256 KB & Memória RAM principal \\ \hline
-{\color{suave}Reservado}         & \cod{0x8004\_0000} & \cod{0x8FFF\_FFFF} & $\sim$255 MB & {\color{suave}Espaço não utilizado} \\ \hline
-\textbf{\color{roxo}NPU}         & \cod{0x9000\_0000} & \cod{0x9FFF\_FFFF} & 256 MB & \emph{Neural Processing Unit} \\ \hline
+\textbf{\color{laranja}DDR2}     & \cod{0xC000\_0000} & \cod{0xC7FF\_FFFF} & 128 MB & Memória externa (só na Nexys A7) \\ \hline
 \end{tabularx}}
 
+{\small Os endereços fora da tabela estão livres: um acesso a eles termina com exceção de acesso (\cod{mcause} 5 ou 7). Até a versão 2.5 do SoC, cada periférico ocupava uma região de 256 MB.}
+
 \secao{A.2 Mapa de memória do GPIO}
-{\small Base \cod{0x2000\_0000}. Os nomes são os da tabela \gui{SOC MEMORY MAP} da aba de E/S (experimento 2).}
+{\small Base \cod{0x1000\_2000}. O GPIO é dividido em \textbf{portas} de 64 bytes, como num microcontrolador; as três
+faixas são as linhas da tabela \gui{SOC MEMORY MAP} da aba de E/S (experimento 2).}
 \par\vspace{2mm}
 {\small\arrayrulecolor{borda}\renewcommand{\arraystretch}{1.4}
-\noindent\begin{tabularx}{\linewidth}{|>{\centering\arraybackslash}m{1.3cm}|>{\centering\arraybackslash}m{2.25cm}|>{\raggedright\arraybackslash}m{3.1cm}|>{\centering\arraybackslash}m{1.3cm}|>{\raggedright\arraybackslash}X|}
+\noindent\begin{tabularx}{\linewidth}{|>{\centering\arraybackslash}m{1.9cm}|>{\centering\arraybackslash}m{2.25cm}|>{\raggedright\arraybackslash}X|}
 \hline
 \rowcolor{painelB}{\footnotesize\bfseries\color{titulo}Offset} & {\footnotesize\bfseries\color{titulo}Endereço} &
-{\footnotesize\bfseries\color{titulo}Registrador} & {\footnotesize\bfseries\color{titulo}Acesso} &
-{\footnotesize\bfseries\color{titulo}Descrição} \\ \hline
-\cod{0x0} & \cod{0x2000\_0000} & \cod{GPIO\_LED\_DATA} & R/W & Padrão de bits exibido nos LEDs da placa \\ \hline
-\cod{0x4} & \cod{0x2000\_0004} & \cod{GPIO\_SW\_DATA}  & RO  & Estado das chaves (\emph{switches}) da placa \\ \hline
-\cod{0x8} & \cod{0x2000\_0008} & \cod{GPIO\_HEX\_DATA} & R/W & Valor exibido nos displays de 7 segmentos \\ \hline
+{\footnotesize\bfseries\color{titulo}Bloco} \\ \hline
+\cod{0x000}--\cod{0x0FF} & \cod{0x1000\_2000} & Portas dos Pmods JA, JB, JC e JD (64 bytes cada) \\ \hline
+\cod{0x100} & \cod{0x1000\_2100} & Porta LED: os 16 LEDs da placa (LD0 a LD15) \\ \hline
+\cod{0x140} & \cod{0x1000\_2140} & Porta SW: as 16 chaves (\emph{switches}) \\ \hline
+\cod{0x180} & \cod{0x1000\_2180} & Porta BTN: os botões (BTNU, BTND, BTNL e BTNR) \\ \hline
+\cod{0x200} & \cod{0x1000\_2200} & Displays de 7 segmentos \\ \hline
+\cod{0x280} & \cod{0x1000\_2280} & LEDs RGB (PWM) \\ \hline
+\end{tabularx}}
+
+\vspace{3mm}
+{\small Registradores de cada porta (somados ao endereço da porta; por exemplo, os LEDs acendem com uma escrita em
+\cod{0x1000\_2100 + 0x04 = 0x1000\_2104}, o endereço do programa do experimento 1):}
+\par\vspace{2mm}
+{\small\arrayrulecolor{borda}\renewcommand{\arraystretch}{1.4}
+\noindent\begin{tabularx}{\linewidth}{|>{\centering\arraybackslash}m{1.9cm}|>{\raggedright\arraybackslash}m{3.1cm}|>{\centering\arraybackslash}m{1.3cm}|>{\raggedright\arraybackslash}X|}
+\hline
+\rowcolor{painelB}{\footnotesize\bfseries\color{titulo}Offset} & {\footnotesize\bfseries\color{titulo}Registrador} &
+{\footnotesize\bfseries\color{titulo}Acesso} & {\footnotesize\bfseries\color{titulo}Descrição} \\ \hline
+\cod{0x00} & \cod{IN}  & RO  & Nível lido nos pinos \\ \hline
+\cod{0x04} & \cod{OUT} & R/W & Valor das saídas \\ \hline
+\cod{0x08} & \cod{DIR} & R/W & Direção de cada pino (1 = saída); nos Pmods \\ \hline
+\cod{0x0C}, \cod{0x10}, \cod{0x14} & \cod{OUTSET}, \cod{OUTCLR}, \cod{OUTTGL} & WO & Liga, desliga ou inverte os pinos cujo bit é 1 \\ \hline
+\cod{0x18}, \cod{0x1C}, \cod{0x20} & \cod{IE}, \cod{IES}, \cod{IFG} & R/W & Interrupção por pino: habilita, borda e pendência \\ \hline
 \end{tabularx}}
 
 \secao{A.3 Mapa de memória da UART}
